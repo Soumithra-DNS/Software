@@ -1,0 +1,458 @@
+import { Feather } from '@expo/vector-icons';
+import { decode } from 'base64-arraybuffer';
+import * as FileSystem from 'expo-file-system';
+import * as ImagePicker from 'expo-image-picker';
+import { useLocalSearchParams } from 'expo-router';
+import React, { useEffect, useState } from 'react';
+import {
+    Alert,
+    Image,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TextInput,
+    TouchableOpacity,
+    View,
+} from 'react-native';
+import { RadioButton } from 'react-native-paper';
+import { supabase } from '../lib/supabase';
+
+// UPDATED: Added image_uri_temp to hold a locally selected image before upload
+type Question = {
+    id: string;
+    question: string;
+    options: string[];
+    correct_index: number | null;
+    marks: number | null;
+    neg_marks: number | null;
+    image_url: string | null;
+    image_uri_temp?: string | null; // For newly selected local image
+};
+
+export default function EditQuestion() {
+    const { question_set_id, subject, topic } = useLocalSearchParams();
+    const [questions, setQuestions] = useState<Question[]>([]);
+    const [loading, setLoading] = useState(true);
+
+    const fetchQuestions = async () => {
+        setLoading(true);
+        const { data, error } = await supabase
+            .from('questions')
+            .select('*')
+            .eq('question_set_id', question_set_id)
+            .order('created_at', { ascending: true });
+
+        if (error) {
+            Alert.alert('Error fetching questions');
+            console.log('Fetch error:', error);
+        } else if (data) {
+            // Initialize with an empty temporary image field
+            const questionsWithTemp = data.map(q => ({
+                ...q,
+                image_uri_temp: null,
+            }));
+            setQuestions(questionsWithTemp);
+        }
+        setLoading(false);
+    };
+
+    useEffect(() => {
+        fetchQuestions();
+    }, []);
+
+    const pickImage = async (index: number) => {
+        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (status !== 'granted') {
+            Alert.alert('Permission required', 'Media library permission is required to pick images.');
+            return;
+        }
+
+        const result = await ImagePicker.launchImageLibraryAsync({
+            allowsEditing: true,
+            quality: 1,
+        });
+
+        if (!result.canceled && result.assets && result.assets.length > 0) {
+            const newQuestions = [...questions];
+            // Store the local URI in a temporary field
+            newQuestions[index].image_uri_temp = result.assets[0].uri;
+            // Clear existing image_url if a new image is selected to ensure the new one is uploaded
+            // newQuestions[index].image_url = null; // Optional: Keep existing URL until save is successful
+            setQuestions(newQuestions);
+        }
+    };
+
+    const addNewQuestionForm = () => {
+        const newQuestion: Question = {
+            id: `temp-${Date.now()}`,
+            question: '',
+            options: ['', '', '', ''],
+            correct_index: 0,
+            marks: 1,
+            neg_marks: 0,
+            image_url: null,
+            image_uri_temp: null,
+        };
+        setQuestions([...questions, newQuestion]);
+    };
+
+    const uploadImage = async (uri: string) => {
+        const fileName = uri.split('/').pop()!;
+        // The CreateQuestion component uses fetch and ArrayBuffer, which is generally more robust
+        // than FileSystem.readAsStringAsync and base64-arraybuffer's decode.
+        // For consistency with the CreateQuestion component, let's use the fetch approach.
+
+        const originalName = uri.split('/').pop() || `image_${Date.now()}.jpg`;
+        // Create a unique path for Supabase storage
+        const filePath = `questions/${Date.now()}_${originalName}`;
+
+        const response = await fetch(uri);
+        if (!response.ok) throw new Error('Failed to fetch file for upload');
+        const arrayBuffer = await response.arrayBuffer();
+        const uint8Array = new Uint8Array(arrayBuffer);
+
+        const { error: uploadError } = await supabase.storage
+            .from('questions')
+            .upload(filePath, uint8Array, {
+                contentType: response.headers.get('Content-Type') || 'image/jpeg',
+                upsert: true,
+            });
+
+        if (uploadError) throw uploadError;
+
+        const publicUrlResponse = supabase.storage
+            .from('questions')
+            .getPublicUrl(filePath);
+
+        if (!publicUrlResponse || !publicUrlResponse.data || !publicUrlResponse.data.publicUrl) {
+            throw new Error('Failed to get public URL');
+        }
+
+        return publicUrlResponse.data.publicUrl;
+    };
+
+
+    const saveQuestion = async (index: number) => {
+        const q = questions[index];
+
+        if (!q.question || q.options.includes('') || q.correct_index === null) {
+            Alert.alert('Error', 'Please fill all fields and select the correct option.');
+            return;
+        }
+
+        try {
+            let imageUrl = q.image_url;
+
+            // Check if there is a newly selected image to upload
+            if (q.image_uri_temp) {
+                imageUrl = await uploadImage(q.image_uri_temp);
+            }
+
+            if (q.id.startsWith('temp-')) {
+                // INSERT new question
+                const { data, error } = await supabase
+                    .from('questions')
+                    .insert({
+                        question_set_id,
+                        question: q.question,
+                        options: q.options,
+                        correct_index: q.correct_index,
+                        marks: q.marks,
+                        neg_marks: q.neg_marks,
+                        image_url: imageUrl,
+                    })
+                    .select()
+                    .single();
+
+                if (error) throw error;
+
+                const updated = [...questions];
+                // Update the temporary question with the new DB ID and public URL
+                updated[index] = {
+                    ...data,
+                    image_uri_temp: null, // Clear the temporary URI
+                };
+                setQuestions(updated);
+                Alert.alert('Success', 'Question added successfully!');
+            } else {
+                // UPDATE existing question
+                const { error } = await supabase
+                    .from('questions')
+                    .update({
+                        question: q.question,
+                        options: q.options,
+                        correct_index: q.correct_index,
+                        marks: q.marks,
+                        neg_marks: q.neg_marks,
+                        image_url: imageUrl,
+                    })
+                    .eq('id', q.id);
+
+                if (error) throw error;
+
+                // Update state after successful update
+                const updated = [...questions];
+                updated[index].image_url = imageUrl;
+                updated[index].image_uri_temp = null;
+                setQuestions(updated);
+                Alert.alert('Success', 'Question updated successfully!');
+            }
+        } catch (err: any) {
+            console.log('Save error:', err.message);
+            Alert.alert('Failed to save question');
+        }
+    };
+
+    const deleteQuestion = async (index: number) => {
+        const q = questions[index];
+
+        try {
+            if (q.id.startsWith('temp-')) {
+                const updated = [...questions];
+                updated.splice(index, 1);
+                setQuestions(updated);
+                return;
+            }
+
+            const { error } = await supabase.from('questions').delete().eq('id', q.id);
+            if (error) throw error;
+
+            const updated = [...questions];
+            updated.splice(index, 1);
+            setQuestions(updated);
+            Alert.alert('Success', 'Question deleted successfully!');
+        } catch (err: any) {
+            Alert.alert('Delete failed');
+            console.log('Delete error:', err.message);
+        }
+    };
+
+    if (loading) return <Text style={{ padding: 20 }}>Loading...</Text>;
+
+    return (
+        <ScrollView contentContainerStyle={styles.scrollContent}>
+            <Text style={styles.heading}>Edit Questions</Text>
+            <Text style={styles.subheading}>
+                {subject} - {topic}
+            </Text>
+
+            {questions.map((q, idx) => (
+                <View key={q.id} style={styles.card}>
+                    <Text style={styles.blockTitle}>Question {idx + 1}</Text>
+
+                    <TextInput
+                        style={styles.input}
+                        placeholder="Question"
+                        placeholderTextColor="gray"
+                        value={q.question}
+                        onChangeText={(text) => {
+                            const updated = [...questions];
+                            updated[idx].question = text;
+                            setQuestions(updated);
+                        }}
+                    />
+
+                    <TouchableOpacity style={styles.uploadButton} onPress={() => pickImage(idx)}>
+                        <Text style={styles.uploadText}>+ Upload/Change Image</Text>
+                    </TouchableOpacity>
+
+                    {/* Display the temporary local image or the existing remote one */}
+                    {(q.image_uri_temp || q.image_url) && (
+                        <Image source={{ uri: q.image_uri_temp || q.image_url! }} style={styles.preview} />
+                    )}
+
+                    <Text style={styles.label}>Options:</Text>
+                    <RadioButton.Group
+                        onValueChange={(value) => {
+                            const updated = [...questions];
+                            updated[idx].correct_index = parseInt(value);
+                            setQuestions(updated);
+                        }}
+                        value={q.correct_index !== null ? q.correct_index.toString() : '0'}
+                    >
+                        {q.options.map((opt, i) => (
+                            <View key={i} style={styles.optionRow}>
+                                <RadioButton value={i.toString()} />
+                                <TextInput
+                                    style={styles.optionInput}
+                                    value={opt}
+                                    placeholder={`Option ${i + 1}`}
+                                    placeholderTextColor="gray"
+                                    onChangeText={(text) => {
+                                        const updated = [...questions];
+                                        updated[idx].options[i] = text;
+                                        setQuestions(updated);
+                                    }}
+                                />
+                            </View>
+                        ))}
+                    </RadioButton.Group>
+
+                    <View style={styles.markRow}>
+                        <View style={styles.markContainer}>
+                            <Text>Marks</Text>
+                            <TextInput
+                                style={styles.marksInput}
+                                value={q.marks !== null ? q.marks.toString() : ''}
+                                onChangeText={(text) => {
+                                    const updated = [...questions];
+                                    // Use parseFloat for marks
+                                    updated[idx].marks = parseFloat(text) || 0;
+                                    setQuestions(updated);
+                                }}
+                                keyboardType="numeric"
+                            />
+                        </View>
+                        <View style={styles.markContainer}>
+                            <Text>Neg. Mark</Text>
+                            <TextInput
+                                style={styles.marksInput}
+                                value={q.neg_marks !== null ? q.neg_marks.toString() : ''}
+                                onChangeText={(text) => {
+                                    const updated = [...questions];
+                                    // Use parseFloat for negative marks
+                                    updated[idx].neg_marks = parseFloat(text) || 0;
+                                    setQuestions(updated);
+                                }}
+                                keyboardType="numeric"
+                            />
+                        </View>
+                    </View>
+
+                    <View style={styles.buttonRow}>
+                        <TouchableOpacity style={styles.deleteBtn} onPress={() => deleteQuestion(idx)}>
+                            {/* Simplified button content to match CreateQuestion style */}
+                            <Text style={styles.buttonText}>Delete</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.saveBtn} onPress={() => saveQuestion(idx)}>
+                            {/* Simplified button content to match CreateQuestion style */}
+                            <Text style={styles.buttonText}>{q.id.startsWith('temp-') ? 'Save' : 'Update'}</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            ))}
+
+            <TouchableOpacity style={styles.addNewBtn} onPress={addNewQuestionForm}>
+                <Text style={{ fontWeight: 'bold' }}>+ Add New Question</Text>
+            </TouchableOpacity>
+        </ScrollView>
+    );
+}
+
+const styles = StyleSheet.create({
+    scrollContent: {
+        paddingBottom: 50,
+        paddingHorizontal: 20,
+        paddingTop: 60,
+        backgroundColor: '#FF4136',
+    },
+    heading: {
+        fontSize: 22,
+        fontWeight: 'bold',
+        textAlign: 'center',
+        color: 'white',
+    },
+    subheading: {
+        fontSize: 16,
+        textAlign: 'center',
+        marginBottom: 20,
+        color: 'white',
+    },
+    card: {
+        marginBottom: 40,
+        borderBottomWidth: 1,
+        paddingBottom: 20,
+    },
+    blockTitle: {
+        fontSize: 18,
+        fontWeight: 'bold',
+        marginBottom: 10,
+        color: 'black', // Assuming card is white on red background, but setting explicit black for clarity
+    },
+    input: {
+        backgroundColor: '#ffd5e5',
+        borderRadius: 10,
+        paddingHorizontal: 10,
+        height: 45,
+        marginBottom: 15,
+    },
+    uploadButton: {
+        backgroundColor: 'white',
+        padding: 15,
+        borderRadius: 10,
+        alignItems: 'center',
+        marginBottom: 10,
+    },
+    uploadText: {
+        color: '#333',
+        fontWeight: 'bold',
+    },
+    preview: {
+        height: 150,
+        resizeMode: 'contain',
+        marginBottom: 10,
+    },
+    label: {
+        fontWeight: 'bold',
+        marginBottom: 5,
+        color: 'white', // Adjusting label color for red background
+    },
+    optionRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginBottom: 10,
+    },
+    optionInput: {
+        backgroundColor: 'white',
+        borderRadius: 10,
+        flex: 1,
+        height: 40,
+        paddingHorizontal: 10,
+    },
+    markRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        marginVertical: 10,
+    },
+    markContainer: {
+        flex: 1,
+        marginHorizontal: 5,
+        color: 'white', // Adjusting mark container text color
+    },
+    marksInput: {
+        backgroundColor: 'white',
+        borderRadius: 10,
+        paddingHorizontal: 10,
+        height: 40,
+        marginTop: 5,
+    },
+    buttonRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        marginTop: 10,
+    },
+    deleteBtn: {
+        backgroundColor: '#000000',
+        padding: 12,
+        borderRadius: 10,
+        flex: 0.45,
+        alignItems: 'center',
+    },
+    saveBtn: {
+        backgroundColor: '#00b300',
+        padding: 12,
+        borderRadius: 10,
+        flex: 0.45,
+        alignItems: 'center',
+    },
+    buttonText: {
+        color: 'white',
+        fontWeight: 'bold',
+    },
+    addNewBtn: {
+        backgroundColor: 'white',
+        padding: 12,
+        borderRadius: 10,
+        alignItems: 'center',
+    },
+});
